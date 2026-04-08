@@ -1,4 +1,6 @@
-# generate_pptx_use_llm
+# llm_to_pptx
+
+Repository name: `llm_to_pptx`
 
 把信息图图片转成高还原、可编辑的 PPTX。
 
