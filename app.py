@@ -29,6 +29,9 @@ from generate_pptx import (
     remove_text_from_image,
 )
 from src.gemini_client import reset_client
+from src.provider_utils import (
+    detect_provider,
+)
 from google.genai.errors import ClientError as GeminiClientError, ServerError as GeminiServerError
 
 try:
@@ -43,6 +46,13 @@ except ImportError:
 
         effective_base_url = base_url if base_url is not None else os.getenv("GEMINI_BASE_URL", "")
         return "gemini-3.1-pro-preview" if effective_base_url else "gemini-3.1-pro-preview"
+
+try:
+    from generate_pptx import resolve_default_image_edit_model
+except ImportError:
+    def resolve_default_image_edit_model(base_url: str | None = None) -> str:
+        _ = base_url
+        return IMAGE_EDIT_MODEL
 
 try:
     from openai import APIStatusError as OpenAIStatusError, APIConnectionError as OpenAIConnectionError, APITimeoutError as OpenAITimeoutError
@@ -70,7 +80,36 @@ def _init_page_config():
 def _render_api_mode_notice(base_url: str):
     """Show the user which API mode is currently active."""
     suggested_model = resolve_default_text_model(base_url)
+    suggested_image_model = resolve_default_image_edit_model(base_url)
+    provider = detect_provider(base_url)
+    if provider == "modelscope":
+        st.info(
+            f"""
+当前是 **ModelScope 模式**。
+
+- 建议文本分析模型使用 `{suggested_model}`
+- 建议图片编辑模型使用 `{suggested_image_model}`
+- 文本分析走 `chat.completions` 的 OpenAI 兼容接口
+- 图片编辑走 ModelScope 的 `v1/images/generations` 异步任务接口
+"""
+        )
+        return
+
     if base_url:
+        st.info(
+            f"""
+当前是 **代理 / OpenAI 兼容模式**。
+
+- 建议文本分析模型使用代理支持的多模态模型，例如 `{suggested_model}`
+- 建议图片编辑模型使用 `{suggested_image_model}`
+- 图片擦字会先尝试 `chat.completions + response_modalities=["image"]`
+- 如果代理不支持，再自动回退到 `images.edit`
+- 不同代理对图片编辑能力支持不完全一致
+"""
+        )
+        return
+
+    if provider == "modelscope":
         st.info(
             f"""
 当前是 **代理 / OpenAI 兼容模式**。
@@ -122,7 +161,7 @@ def _render_sidebar():
         st.header("⚙️ 配置")
 
         api_key = st.text_input(
-            "Gemini API Key",
+            "API Key / Token",
             type="password",
             value="",
             help="请输入你自己的 Gemini API Key",
@@ -146,7 +185,7 @@ def _render_sidebar():
 
         image_edit_model = st.text_input(
             "图片编辑模型",
-            value=IMAGE_EDIT_MODEL,
+            value=resolve_default_image_edit_model(base_url),
             help="用于擦除图片上文字的模型",
         )
 
@@ -348,6 +387,7 @@ def _process_single_image_with_progress(
                         analyzed_text_elements,
                         graphic_elements,
                         image_edit_model,
+                        model,
                     )
                     st.success("✅ 文字已擦除，干净背景图已生成")
                     clean_image_path = clean_output
@@ -463,7 +503,7 @@ def _process_multiple_images_with_progress(
 
                         remove_text_from_image(
                             img_path, clean_output,
-                            analyzed_text_elements, graphic_elements, image_edit_model,
+                            analyzed_text_elements, graphic_elements, image_edit_model, model,
                         )
                         clean_image_path = clean_output
                         all_clean_paths.append(clean_output)

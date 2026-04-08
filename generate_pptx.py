@@ -27,20 +27,25 @@ import tempfile
 from pathlib import Path
 
 from src.gemini_client import generate_text_with_images, edit_image
+from src.provider_utils import (
+    OFFICIAL_DEFAULT_TEXT_MODEL,
+    OPENAI_COMPAT_DEFAULT_TEXT_MODEL,
+    resolve_default_image_edit_model as _resolve_default_image_edit_model,
+    resolve_default_text_model as _resolve_default_text_model,
+)
 
-OFFICIAL_DEFAULT_MODEL = "gemini-3.1-pro-preview"
-PROXY_DEFAULT_MODEL = "gpt-4o"
-IMAGE_EDIT_MODEL = "gemini-3.1-flash-image-preview"
+OFFICIAL_DEFAULT_MODEL = OFFICIAL_DEFAULT_TEXT_MODEL
+PROXY_DEFAULT_MODEL = OPENAI_COMPAT_DEFAULT_TEXT_MODEL
+IMAGE_EDIT_MODEL = _resolve_default_image_edit_model()
 DEFAULT_FONT_NAME = "Microsoft YaHei"
 
 
 def resolve_default_text_model(base_url: str | None = None) -> str:
-    override = os.getenv("TEXT_ANALYSIS_MODEL_DEFAULT", "").strip()
-    if override:
-        return override
+    return _resolve_default_text_model(base_url)
 
-    effective_base_url = base_url if base_url is not None else os.getenv("GEMINI_BASE_URL", "")
-    return PROXY_DEFAULT_MODEL if effective_base_url else OFFICIAL_DEFAULT_MODEL
+
+def resolve_default_image_edit_model(base_url: str | None = None) -> str:
+    return _resolve_default_image_edit_model(base_url)
 
 
 DEFAULT_MODEL = resolve_default_text_model()
@@ -213,6 +218,7 @@ def remove_text_from_image(
     text_elements: list[dict],
     graphic_elements: list[str] | None = None,
     model: str = IMAGE_EDIT_MODEL,
+    verification_model: str | None = None,
     max_retries: int = 2,
 ) -> str:
     """
@@ -277,7 +283,7 @@ def remove_text_from_image(
         # 验证是否还有残留文字
         if attempt <= max_retries:
             print(f"  [验证] 检查残留文字...")
-            remaining = _verify_text_removed(output_path)
+            remaining = _verify_text_removed(output_path, model=verification_model or DEFAULT_MODEL)
             if not remaining:
                 print(f"  ✓ 文字已全部擦除")
                 break
@@ -415,7 +421,10 @@ def process_single_image(
 
                 remove_text_from_image(
                     image_path, clean_image_path,
-                    analyzed_text_elements, graphic_elements, image_edit_model,
+                    analyzed_text_elements,
+                    graphic_elements,
+                    image_edit_model,
+                    model,
                 )
                 print(f"  干净背景图已生成: {clean_image_path}")
             text_elements = None if skip_text_overlay else analyzed_text_elements

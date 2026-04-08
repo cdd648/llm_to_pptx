@@ -11,6 +11,8 @@ from google import genai
 from google.genai import types
 from google.genai.errors import ClientError, ServerError
 
+from src.image_payload_utils import prepare_image_for_upload
+
 
 # 缓存的客户端实例和对应的配置（用于检测配置变化）
 _client = None
@@ -148,9 +150,7 @@ def generate_text_with_images(
     client = get_client()
     parts = []
     for img_path in image_paths:
-        with open(img_path, "rb") as f:
-            img_bytes = f.read()
-        mime = "image/png" if img_path.lower().endswith(".png") else "image/jpeg"
+        img_bytes, mime = prepare_image_for_upload(img_path)
         parts.append(types.Part.from_bytes(data=img_bytes, mime_type=mime))
     parts.append(types.Part.from_text(text=user_prompt))
 
@@ -212,9 +212,7 @@ def edit_image(
         bytes | None: 编辑后的图片二进制数据
     """
     client = get_client()
-    with open(image_path, "rb") as f:
-        img_bytes = f.read()
-    mime = "image/png" if image_path.lower().endswith(".png") else "image/jpeg"
+    img_bytes, mime = prepare_image_for_upload(image_path)
     parts = [
         types.Part.from_bytes(data=img_bytes, mime_type=mime),
         types.Part.from_text(text=prompt),

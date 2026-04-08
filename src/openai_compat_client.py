@@ -16,6 +16,9 @@ import httpx
 
 from openai import OpenAI, APIError, APIStatusError, APITimeoutError
 
+from src.image_payload_utils import image_bytes_to_data_uri, prepare_image_for_upload
+from src.provider_utils import is_modelscope_base_url
+
 
 # 缓存的客户端实例和对应的配置
 _client = None
@@ -28,6 +31,8 @@ _RETRYABLE_STATUS_CODES = {502, 503, 504}
 # 最大重试次数和重试间隔（秒）
 _MAX_RETRIES = 3
 _RETRY_BASE_DELAY = 2
+_PROXY_MAX_IMAGE_WIDTH = 2048
+_PROXY_MAX_IMAGE_HEIGHT = 2048
 
 
 def _get_base_url() -> str | None:
@@ -36,6 +41,125 @@ def _get_base_url() -> str | None:
     if url:
         return url.rstrip("/")
     return None
+
+
+def _get_api_key() -> str | None:
+    api_key = os.getenv("GEMINI_API_KEY")
+    if api_key:
+        return api_key
+    return None
+
+
+def _download_image(url: str) -> bytes:
+    response = httpx.get(url, timeout=120)
+    response.raise_for_status()
+    return response.content
+
+
+def _build_modelscope_image_payload(model: str, prompt: str, image_path: str) -> list[dict]:
+    raw_bytes, mime_type = prepare_image_for_upload(
+        image_path,
+        max_width=_PROXY_MAX_IMAGE_WIDTH,
+        max_height=_PROXY_MAX_IMAGE_HEIGHT,
+    )
+    raw_b64 = base64.b64encode(raw_bytes).decode("utf-8")
+    data_uri = _image_to_base64_data_uri(raw_bytes, mime_type)
+
+    return [
+        {"model": model, "prompt": prompt, "image_url": data_uri},
+        {"model": model, "prompt": prompt, "image_base64": raw_b64},
+        {"model": model, "prompt": prompt, "image_base64": data_uri},
+    ]
+
+
+def _extract_modelscope_image_url(data: dict) -> str | None:
+    candidates = []
+
+    if isinstance(data.get("output_images"), list):
+        candidates.extend(data["output_images"])
+    if isinstance(data.get("images"), list):
+        candidates.extend(data["images"])
+
+    for item in candidates:
+        if isinstance(item, str):
+            return item
+        if isinstance(item, dict):
+            if item.get("url"):
+                return item["url"]
+            if item.get("image_url"):
+                return item["image_url"]
+
+    return None
+
+
+def _poll_modelscope_task(base_url: str, api_key: str, task_id: str) -> dict:
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "X-ModelScope-Task-Type": "image_generation",
+    }
+
+    deadline = time.time() + 600
+    task_url = f"{base_url}/tasks/{task_id}"
+
+    with httpx.Client(timeout=120.0) as client:
+        while time.time() < deadline:
+            response = client.get(task_url, headers=headers)
+            response.raise_for_status()
+            data = response.json()
+            status = data.get("task_status")
+
+            if status == "SUCCEED":
+                return data
+            if status == "FAILED":
+                raise RuntimeError(f"ModelScope image edit failed: {data}")
+
+            time.sleep(5)
+
+    raise TimeoutError(f"Timed out waiting for ModelScope task {task_id}")
+
+
+def _edit_image_via_modelscope(model: str, prompt: str, image_path: str) -> bytes | None:
+    base_url = _get_base_url()
+    api_key = _get_api_key()
+
+    if not base_url or not api_key:
+        raise ValueError("ModelScope image editing requires GEMINI_BASE_URL and GEMINI_API_KEY")
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "X-ModelScope-Async-Mode": "true",
+    }
+    endpoint = f"{base_url}/images/generations"
+    errors: list[str] = []
+
+    with httpx.Client(timeout=120.0) as client:
+        for payload in _build_modelscope_image_payload(model, prompt, image_path):
+            response = client.post(endpoint, headers=headers, json=payload)
+
+            if response.is_success:
+                data = response.json()
+                image_url = _extract_modelscope_image_url(data)
+                if image_url:
+                    return _download_image(image_url)
+
+                task_id = data.get("task_id")
+                if task_id:
+                    final_data = _poll_modelscope_task(base_url, api_key, task_id)
+                    final_url = _extract_modelscope_image_url(final_data)
+                    if final_url:
+                        return _download_image(final_url)
+                    raise RuntimeError(f"ModelScope task succeeded but returned no image URL: {final_data}")
+
+                errors.append(str(data))
+                continue
+
+            try:
+                errors.append(response.text)
+            except Exception:
+                errors.append(f"HTTP {response.status_code}")
+
+    raise RuntimeError("ModelScope image edit failed for all payload variants: " + " | ".join(errors))
 
 
 def get_client() -> OpenAI:
@@ -51,7 +175,7 @@ def get_client() -> OpenAI:
     """
     global _client, _cached_api_key, _cached_base_url
 
-    api_key = os.getenv("GEMINI_API_KEY")
+    api_key = _get_api_key()
     base_url = _get_base_url()
 
     if not api_key:
@@ -112,30 +236,18 @@ def _call_with_retry(callable_fn):
     raise last_exception
 
 
-def _image_to_base64_data_uri(image_path: str) -> str:
+def _image_to_base64_data_uri(image_bytes: bytes, mime_type: str) -> str:
     """
-    将图片文件转换为 base64 data URI 格式，用于 OpenAI Vision API
+    将图片字节转换为 base64 data URI 格式，用于 OpenAI Vision API
 
     Args:
-        image_path: 图片文件路径
+        image_bytes: 图片二进制数据
+        mime_type: 图片 MIME 类型
 
     Returns:
         str: base64 编码的 data URI 字符串
     """
-    mime_map = {
-        ".png": "image/png",
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".gif": "image/gif",
-        ".bmp": "image/bmp",
-        ".webp": "image/webp",
-    }
-    ext = os.path.splitext(image_path)[1].lower()
-    mime_type = mime_map.get(ext, "image/jpeg")
-
-    with open(image_path, "rb") as f:
-        b64 = base64.b64encode(f.read()).decode("utf-8")
-    return f"data:{mime_type};base64,{b64}"
+    return image_bytes_to_data_uri(image_bytes, mime_type)
 
 
 def generate_text(model: str, system_prompt: str, user_prompt: str) -> str:
@@ -184,17 +296,23 @@ def generate_text_with_images(
     client = get_client()
 
     # 构建 content 数组：先放所有图片，再放文字提示
-    content_parts = []
+    content_parts = [
+        {
+            "type": "text",
+            "text": user_prompt,
+        }
+    ]
     for img_path in image_paths:
-        data_uri = _image_to_base64_data_uri(img_path)
+        image_bytes, mime_type = prepare_image_for_upload(
+            img_path,
+            max_width=_PROXY_MAX_IMAGE_WIDTH,
+            max_height=_PROXY_MAX_IMAGE_HEIGHT,
+        )
+        data_uri = _image_to_base64_data_uri(image_bytes, mime_type)
         content_parts.append({
             "type": "image_url",
             "image_url": {"url": data_uri},
         })
-    content_parts.append({
-        "type": "text",
-        "text": user_prompt,
-    })
 
     messages = []
     if system_prompt:
@@ -268,12 +386,23 @@ def edit_image(
     Returns:
         bytes | None: 编辑后的图片二进制数据，不支持则返回 None
     """
+    if is_modelscope_base_url(_get_base_url()):
+        try:
+            return _edit_image_via_modelscope(model, prompt, image_path)
+        except Exception as e:
+            raise RuntimeError(f"ModelScope image edit failed: {e}") from e
+
     client = get_client()
 
     def _do_call():
         # 方案1：尝试 vectorengine.ai 格式（chat completions + response_modalities）
         try:
-            data_uri = _image_to_base64_data_uri(image_path)
+            image_bytes, mime_type = prepare_image_for_upload(
+                image_path,
+                max_width=_PROXY_MAX_IMAGE_WIDTH,
+                max_height=_PROXY_MAX_IMAGE_HEIGHT,
+            )
+            data_uri = _image_to_base64_data_uri(image_bytes, mime_type)
 
             response = client.chat.completions.create(
                 model=model,
@@ -306,8 +435,11 @@ def edit_image(
                 raise
 
         # 方案2：标准 OpenAI images/edit 格式
-        with open(image_path, "rb") as f:
-            image_file = f.read()
+        image_file, _ = prepare_image_for_upload(
+            image_path,
+            max_width=_PROXY_MAX_IMAGE_WIDTH,
+            max_height=_PROXY_MAX_IMAGE_HEIGHT,
+        )
 
         response = client.images.edit(
             model=model,

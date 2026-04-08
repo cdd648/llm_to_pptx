@@ -1,13 +1,14 @@
 # generate_pptx_use_llm
 
-使用 Gemini LLM 将信息图图片转换为高还原度可编辑 PPTX 文件。
+把信息图图片转成高还原、可编辑的 PPTX。
 
-## 原理
+项目会先用多模态模型识别图片里的文本位置和样式，再生成一张去掉文字的干净背景图，最后把可编辑文本重新铺回 PPT。
 
-1. **文本分析** — Gemini 视觉模型识别图片中所有文字的位置、字号、颜色、对齐方式
-2. **文字擦除** — Gemini 图片编辑模型去除原图上的文字，保留背景、图标等视觉元素
-3. **验证重试** — 自动检测擦除后是否有残留文字，如有则自动重试（最多 2 轮）
-4. **PPTX 合成** — 干净背景图作为全屏幻灯片背景，在文字原位叠加可编辑透明文本框
+## 现在支持的后端
+
+- Google Gemini 原生接口
+- OpenAI 兼容代理
+- ModelScope OpenAI 兼容文本分析 + ModelScope 异步图片编辑
 
 ## 安装
 
@@ -17,50 +18,64 @@ pip install -r requirements.txt
 
 ## 配置
 
-复制 `.env.example` 为 `.env`，填入 Gemini API Key：
+复制 `.env.example` 为 `.env`，然后填写你的密钥。
+
+### 1. Google Gemini
 
 ```bash
-cp .env.example .env
-# 编辑 .env 填入 GEMINI_API_KEY
+GEMINI_API_KEY=your_google_api_key
+GEMINI_BASE_URL=
 ```
 
-## 使用
+### 2. ModelScope
+
+```bash
+GEMINI_API_KEY=your_modelscope_token
+GEMINI_BASE_URL=https://api-inference.modelscope.cn/v1
+TEXT_ANALYSIS_MODEL_DEFAULT=moonshotai/Kimi-K2.5
+IMAGE_EDIT_MODEL_DEFAULT=FireRedTeam/FireRed-Image-Edit-1.1
+```
+
+说明：
+
+- `GEMINI_API_KEY` 这个变量名为了兼容旧代码保留不变，也可以直接填 ModelScope Token。
+- ModelScope 文本分析走 `chat.completions`。
+- ModelScope 图片编辑走 `v1/images/generations` 异步任务轮询。
+
+## CLI 用法
 
 ```bash
 # 单张图片
-python generate_pptx.py --image <图片路径> --output output.pptx
+python generate_pptx.py --image path/to/image.png --output output.pptx
 
-# 批量处理目录下所有图片
-python generate_pptx.py --image-dir <图片目录> --output output.pptx
+# 批量处理目录
+python generate_pptx.py --image-dir examples/demo --output output.pptx
 
-# 保留擦除文字后的干净背景图
-python generate_pptx.py --image-dir <图片目录> --output output.pptx --keep-clean
+# 保留擦字后的干净背景图
+python generate_pptx.py --image-dir examples/demo --output output.pptx --keep-clean
+
+# 指定 ModelScope 模型
+python generate_pptx.py ^
+  --image path/to/image.png ^
+  --output output.pptx ^
+  --model moonshotai/Kimi-K2.5 ^
+  --image-edit-model FireRedTeam/FireRed-Image-Edit-1.1
 ```
 
-### 示例
+## Web UI
 
 ```bash
-python generate_pptx.py --image-dir examples/俄罗斯地理和文化 --output 俄罗斯地理和文化.pptx
+streamlit run app.py
 ```
 
-### 参数说明
+在侧边栏里：
 
-| 参数 | 说明 |
-|------|------|
-| `--image` | 单张图片路径 |
-| `--image-dir` | 图片目录（按文件名排序） |
-| `--output` | 输出 PPTX 路径（默认 output.pptx） |
-| `--model` | 文本分析模型（默认 gemini-3-pro-preview） |
-| `--image-edit-model` | 图片编辑模型（默认 gemini-3-pro-image-preview） |
-| `--no-text` | 不添加文本叠加层，仅图片背景 |
-| `--keep-clean` | 保留擦除文字后的干净图片 |
+- `API Key / Token` 填 Google Key、代理 Key 或 ModelScope Token
+- `API Base URL` 填代理地址；如果是 ModelScope，填 `https://api-inference.modelscope.cn/v1`
+- 文本分析模型可填 `moonshotai/Kimi-K2.5`
+- 图片编辑模型可填 `FireRedTeam/FireRed-Image-Edit-1.1`
 
-## 文章
+## 说明
 
-本项目属于[《儿子要做PPT，我只好继续写代码》](https://mp.weixin.qq.com/s/cpiS5AOK7h6aBAfDAHl5VA)的演示代码项目。
-
-关注公众号获取更多内容:
-
-**AI Native启示录**
-
-<img src="images/qrcode.jpg" width="200" />
+- ModelScope 图片编辑接口是异步任务，首次返回 `task_id` 后项目会自动轮询直到成功或失败。
+- 不同 OpenAI 兼容代理对图片编辑的支持差异很大；如果失败，可以先勾选“直接使用原图生成 PPTX”兜底。
